@@ -106,3 +106,99 @@ export function hash(value: string): string {
   for (let i = 0; i < value.length; i++) result = Math.imul(result ^ value.charCodeAt(i), 16777619);
   return (result >>> 0).toString(36);
 }
+
+/**
+ * Merge newly evaluated rules with a previously saved profile:
+ * - For consent rechecks, preserve all existing rules (including disabled choices) and append
+ *   newly detected selectors without discarding unrelated rules.
+ * - For ordinary re-analysis, preserve disabled choices on matching selectors and retain
+ *   disabled rules absent from the new result so keep-visible overrides are not lost.
+ */
+export function mergeProfileRules(
+  before: Profile | null,
+  evaluated: Rule[],
+  reason: "new" | "consent",
+): Rule[] {
+  const previous = before?.rules ?? [];
+  const disabledSelectors = new Set(previous.filter((r) => !r.enabled).map((r) => r.selector));
+  if (reason === "consent") {
+    const merged: Rule[] = previous.map((r) => ({ ...r }));
+    const seen = new Set(merged.map((r) => r.selector));
+    for (const rule of evaluated) {
+      if (seen.has(rule.selector)) continue;
+      seen.add(rule.selector);
+      merged.push({
+        ...rule,
+        enabled: disabledSelectors.has(rule.selector) ? false : rule.enabled,
+      });
+    }
+    return merged.slice(0, 60);
+  }
+  const next: Rule[] = evaluated.map((rule) => ({
+    ...rule,
+    enabled: disabledSelectors.has(rule.selector) ? false : rule.enabled,
+  }));
+  const present = new Set(next.map((r) => r.selector));
+  for (const old of previous) {
+    if (!old.enabled && !present.has(old.selector)) {
+      present.add(old.selector);
+      next.push({ ...old });
+    }
+  }
+  return next.slice(0, 60);
+}
+
+/**
+ * Serialize async operations sharing the same key while allowing distinct keys to run concurrently.
+ */
+export function createKeyedLock() {
+  const tails = new Map<string, Promise<unknown>>();
+  return async <T>(key: string, fn: () => Promise<T>): Promise<T> => {
+    const prev = tails.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(() => gate);
+    tails.set(key, tail);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (tails.get(key) === tail) tails.delete(key);
+    }
+  };
+}
+
+/**
+ * Trailing-edge debounce with a bounded maximum wait so continuous mutations cannot postpone sync indefinitely.
+ */
+export function createBoundedScheduler(
+  run: () => void,
+  debounceMs: number,
+  maxWaitMs: number,
+  timers: {
+    setTimeout: (fn: () => void, ms: number) => number;
+    clearTimeout: (id: number | undefined) => void;
+  },
+) {
+  let debounceId: number | undefined;
+  let maxWaitId: number | undefined;
+  const cancel = () => {
+    timers.clearTimeout(debounceId);
+    timers.clearTimeout(maxWaitId);
+    debounceId = undefined;
+    maxWaitId = undefined;
+  };
+  const flush = () => {
+    cancel();
+    run();
+  };
+  const schedule = () => {
+    timers.clearTimeout(debounceId);
+    debounceId = timers.setTimeout(flush, debounceMs);
+    if (maxWaitId === undefined) maxWaitId = timers.setTimeout(flush, maxWaitMs);
+  };
+  return { schedule, cancel };
+}

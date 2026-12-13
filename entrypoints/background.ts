@@ -10,6 +10,8 @@ import {
 } from "../lib/providers";
 import {
   contextSchema,
+  createKeyedLock,
+  mergeProfileRules,
   POLICY_VERSION,
   ANALYSIS_VERSION,
   shouldAutoAnalyze,
@@ -24,6 +26,12 @@ import {
   type Settings,
   type Snapshot,
 } from "../lib/model";
+
+class PageChangedError extends Error {
+  constructor() {
+    super("Page changed during analysis. Result discarded.");
+  }
+}
 
 const uiMessage = z.discriminatedUnion("type", [
   z.object({ type: z.literal("settings") }),
@@ -43,14 +51,24 @@ const uiMessage = z.discriminatedUnion("type", [
   z.object({ type: z.literal("mode"), mode: z.enum(["manual", "auto"]) }),
   z.object({ type: z.literal("status"), tabId: z.number().int() }),
   z.object({ type: z.literal("analyze"), tabId: z.number().int() }),
-  z.object({ type: z.literal("toggle"), tabId: z.number().int(), enabled: z.boolean() }),
+  z.object({
+    type: z.literal("toggle"),
+    tabId: z.number().int(),
+    contextKey: z.string().min(1).max(200),
+    enabled: z.boolean(),
+  }),
   z.object({
     type: z.literal("rule"),
     tabId: z.number().int(),
+    contextKey: z.string().min(1).max(200),
     selector: z.string().max(400),
     enabled: z.boolean(),
   }),
-  z.object({ type: z.literal("forget"), tabId: z.number().int() }),
+  z.object({
+    type: z.literal("forget"),
+    tabId: z.number().int(),
+    contextKey: z.string().min(1).max(200),
+  }),
 ]);
 const pageMessage = z.discriminatedUnion("type", [
   z.object({
@@ -70,7 +88,16 @@ export default defineBackground(() => {
   const action = browser.action ?? browser.browserAction;
   const jobs = new Map<string, Promise<void>>();
   const tabJobs = new Set<number>();
-  const tabErrors = new Map<number, string>();
+  const tabGenerations = new Map<number, number>();
+  const tabErrors = new Map<number, { generation: number; contextKey: string; message: string }>();
+  const withProfileLock = createKeyedLock();
+  const currentGeneration = (tabId: number) => tabGenerations.get(tabId) ?? 0;
+  const activeTabError = (tabId: number, contextKey?: string) => {
+    const entry = tabErrors.get(tabId);
+    if (!entry || entry.generation !== currentGeneration(tabId)) return null;
+    if (contextKey && entry.contextKey !== contextKey) return null;
+    return entry.message;
+  };
   // Chrome restricts storage to trusted extension contexts. Firefox lacks this
   // API; content code still never reads storage or receives credentials.
   void browser.storage.local
@@ -152,6 +179,7 @@ export default defineBackground(() => {
       await refresh(tabId);
       return;
     }
+    const generation = currentGeneration(tabId);
     const attemptKey = `${reason === "consent" ? "consent" : "auto"}:${snapshot.context.key}:a${ANALYSIS_VERSION}`;
     const task = (async () => {
       const config = await settings();
@@ -167,34 +195,38 @@ export default defineBackground(() => {
         );
       if (!config.enabled) throw new Error("Enable Unclutter before analyzing.");
       tabJobs.add(tabId);
-      tabErrors.delete(tabId);
+      if (tabErrors.get(tabId)?.generation === generation) tabErrors.delete(tabId);
       // Persist BEFORE making a paid request: a failed call or worker restart
       // must not create a retry loop across navigation or another tab.
       await browser.storage.local.set({ [attemptKey]: { startedAt: Date.now(), error: null } });
       await badge(tabId);
-      const rules = await evaluate(snapshot, config.apiKey, config.provider, config.endpoint);
+      const evaluated = await evaluate(snapshot, config.apiKey, config.provider, config.endpoint);
       const latestConfig = await settings();
       if (!latestConfig.enabled || (automatic && latestConfig.mode !== "auto")) return;
+      if (currentGeneration(tabId) !== generation) throw new PageChangedError();
       const current = snapshotSchema.parse(await send<Snapshot>(tabId, "snapshot"));
-      if (current.url !== snapshot.url || current.context.key !== snapshot.context.key)
-        throw new Error("Page changed during analysis. Result discarded.");
-      const latest = await profile(snapshot.context);
-      if (JSON.stringify(latest) !== JSON.stringify(before))
-        throw new Error("Rules changed during analysis. Your edits were kept; retry if needed.");
-      // Preserve individual keep-visible choices when re-evaluating a template.
-      for (const rule of rules)
-        if (before?.rules.some((old) => old.selector === rule.selector && !old.enabled))
-          rule.enabled = false;
-      const next: Profile = {
-        ...snapshot.context,
-        enabled: before?.enabled ?? true,
-        version: POLICY_VERSION,
-        analysisVersion: ANALYSIS_VERSION,
-        analyzedAt: Date.now(),
-        candidateCount: snapshot.candidates.length,
-        rules,
-      };
-      await browser.storage.local.set({ [profileKey(next.key)]: next });
+      if (
+        currentGeneration(tabId) !== generation ||
+        current.url !== snapshot.url ||
+        current.context.key !== snapshot.context.key
+      )
+        throw new PageChangedError();
+      await withProfileLock(snapshot.context.key, async () => {
+        const latest = await profile(snapshot.context);
+        if (JSON.stringify(latest) !== JSON.stringify(before))
+          throw new Error("Rules changed during analysis. Your edits were kept; retry if needed.");
+        const rules = mergeProfileRules(before, evaluated, reason);
+        const next: Profile = {
+          ...snapshot.context,
+          enabled: before?.enabled ?? true,
+          version: POLICY_VERSION,
+          analysisVersion: ANALYSIS_VERSION,
+          analyzedAt: Date.now(),
+          candidateCount: snapshot.candidates.length,
+          rules,
+        };
+        await browser.storage.local.set({ [profileKey(next.key)]: next });
+      });
       // A consent re-check stays recorded even on success, or a banner the model keeps
       // would trigger it again on every load.
       if (reason !== "consent") await browser.storage.local.remove(attemptKey);
@@ -204,23 +236,30 @@ export default defineBackground(() => {
       await task;
     } catch (error) {
       const message = error instanceof Error ? error.message : "Analysis failed.";
-      tabErrors.set(tabId, message);
-      await browser.storage.local.set({ [attemptKey]: { startedAt: Date.now(), error: message } });
+      if (!(error instanceof PageChangedError)) {
+        if (currentGeneration(tabId) === generation)
+          tabErrors.set(tabId, { generation, contextKey: snapshot.context.key, message });
+        await browser.storage.local.set({
+          [attemptKey]: { startedAt: Date.now(), error: message },
+        });
+      }
       throw error;
     } finally {
       jobs.delete(snapshot.context.key);
       tabJobs.delete(tabId);
       await broadcast();
-      if (tabErrors.has(tabId)) await badge(tabId, undefined, true);
+      if (activeTabError(tabId)) await badge(tabId, undefined, true);
     }
   };
 
   browser.tabs.onRemoved.addListener((tabId) => {
     tabJobs.delete(tabId);
     tabErrors.delete(tabId);
+    tabGenerations.delete(tabId);
   });
   browser.tabs.onUpdated.addListener((tabId, change) => {
-    if (change.status === "loading") {
+    if (change.status === "loading" || change.url) {
+      tabGenerations.set(tabId, currentGeneration(tabId) + 1);
       tabErrors.delete(tabId);
       void badge(tabId).catch(() => undefined);
     }
@@ -251,7 +290,7 @@ export default defineBackground(() => {
           enabled: config.enabled,
           hiddenCount: message.hiddenCount,
         };
-        await badge(sender.tab.id, state, tabErrors.has(sender.tab.id));
+        await badge(sender.tab.id, state, !!activeTabError(sender.tab.id, message.context.key));
         return {
           profile: saved,
           enabled: config.enabled,
@@ -314,7 +353,7 @@ export default defineBackground(() => {
         return {
           ...state,
           busy: tabJobs.has(message.tabId) || jobs.has(state.context.key),
-          error: tabErrors.get(message.tabId) ?? attempt?.error ?? null,
+          error: activeTabError(message.tabId, state.context.key) ?? attempt?.error ?? null,
         };
       }
       if (message.type === "analyze") {
@@ -322,22 +361,26 @@ export default defineBackground(() => {
         return null;
       }
       const snapshot = snapshotSchema.parse(await send<Snapshot>(message.tabId, "snapshot"));
-      const saved = await profile(snapshot.context);
-      if (!saved) throw new Error("Analyze this page type first.");
-      if (message.type === "forget")
-        await browser.storage.local.remove([
-          profileKey(saved.key),
-          `consent:${saved.key}:a${ANALYSIS_VERSION}`,
-        ]);
-      else {
-        if (message.type === "toggle") saved.enabled = message.enabled;
-        if (message.type === "rule") {
-          const rule = saved.rules.find((r) => r.selector === message.selector);
-          if (!rule) throw new Error("Rule not found.");
-          rule.enabled = message.enabled;
+      if (snapshot.context.key !== message.contextKey)
+        throw new Error("Page changed. Reloaded current page state.");
+      await withProfileLock(snapshot.context.key, async () => {
+        const saved = await profile(snapshot.context);
+        if (!saved) throw new Error("Analyze this page type first.");
+        if (message.type === "forget")
+          await browser.storage.local.remove([
+            profileKey(saved.key),
+            `consent:${saved.key}:a${ANALYSIS_VERSION}`,
+          ]);
+        else {
+          if (message.type === "toggle") saved.enabled = message.enabled;
+          if (message.type === "rule") {
+            const rule = saved.rules.find((r) => r.selector === message.selector);
+            if (!rule) throw new Error("Rule not found.");
+            rule.enabled = message.enabled;
+          }
+          await browser.storage.local.set({ [profileKey(saved.key)]: saved });
         }
-        await browser.storage.local.set({ [profileKey(saved.key)]: saved });
-      }
+      });
       tabErrors.delete(message.tabId);
       await broadcast();
       return null;

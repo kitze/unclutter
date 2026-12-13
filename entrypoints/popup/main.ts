@@ -48,6 +48,14 @@ function render() {
   toggle.textContent = current?.profile?.enabled ? "Pause" : "Resume";
   const selectedProvider = resolveProvider(provider.value);
   provider.disabled = working;
+  global.disabled = working;
+  mode.disabled = working;
+  get<HTMLButtonElement>("forget").disabled = !!busy;
+  get<HTMLButtonElement>("remove-key").disabled = working;
+  get<HTMLInputElement>("api-key").disabled = working;
+  get<HTMLInputElement>("laya-url").disabled = working;
+  const saveButton = get("key-form").querySelector<HTMLButtonElement>('button[type="submit"]');
+  if (saveButton) saveButton.disabled = working;
   const laya = selectedProvider === "laya";
   get("laya-fields").hidden = !laya;
   get<HTMLInputElement>("api-key").placeholder = laya
@@ -121,10 +129,16 @@ function render() {
     info.append(title, selector);
     label.append(checkbox, info);
     rules.append(label);
-    checkbox.addEventListener(
-      "change",
-      () => void act({ type: "rule", tabId, selector: rule.selector, enabled: checkbox.checked }),
-    );
+    checkbox.addEventListener("change", () => {
+      if (!current) return;
+      void act({
+        type: "rule",
+        tabId,
+        contextKey: current.context.key,
+        selector: rule.selector,
+        enabled: checkbox.checked,
+      });
+    });
   }
 }
 async function load() {
@@ -168,8 +182,8 @@ async function load() {
   )
     poll = setTimeout(() => void load().catch(error), 900);
 }
-async function act(message: object) {
-  if (working) return;
+async function act(message: object): Promise<boolean> {
+  if (working) return false;
   working = true;
   errorBox.hidden = true;
   get("notice").hidden = true;
@@ -177,9 +191,12 @@ async function act(message: object) {
   try {
     await request(message);
     await load();
+    return true;
   } catch (err) {
     provider.value = savedProvider;
+    await load().catch(() => undefined);
     error(err);
+    return false;
   } finally {
     working = false;
     render();
@@ -187,20 +204,29 @@ async function act(message: object) {
 }
 
 analyze.addEventListener("click", () => void act({ type: "analyze", tabId }));
-toggle.addEventListener(
-  "click",
-  () => void act({ type: "toggle", tabId, enabled: !current?.profile?.enabled }),
-);
+toggle.addEventListener("click", () => {
+  if (!current) return;
+  void act({
+    type: "toggle",
+    tabId,
+    contextKey: current.context.key,
+    enabled: !current.profile?.enabled,
+  });
+});
 global.addEventListener("change", () => void act({ type: "global", enabled: global.checked }));
 mode.addEventListener("change", () => void act({ type: "mode", mode: mode.value }));
 provider.addEventListener(
   "change",
   () => void act({ type: "provider", provider: resolveProvider(provider.value) }),
 );
-get("forget").addEventListener("click", () => void act({ type: "forget", tabId }));
+get("forget").addEventListener("click", () => {
+  if (!current) return;
+  void act({ type: "forget", tabId, contextKey: current.context.key });
+});
 get("remove-key").addEventListener("click", () => void act({ type: "removeKey" }));
 get("key-form").addEventListener("submit", (event) => {
   event.preventDefault();
+  if (working) return;
   const input = get<HTMLInputElement>("api-key");
   const key = input.value.trim();
   if (resolveProvider(provider.value) === "laya") {
@@ -210,9 +236,9 @@ get("key-form").addEventListener("submit", (event) => {
       return;
     }
     void (async () => {
-      await act({ type: "saveLaya", endpoint: url, key });
-      input.value = "";
-      if (errorBox.hidden) {
+      const saved = await act({ type: "saveLaya", endpoint: url, key });
+      if (saved) {
+        input.value = "";
         get<HTMLDetailsElement>("connection").open = false;
         get("notice").textContent = "Laya server saved. Analyze a page to verify it responds.";
         get("notice").hidden = false;
@@ -225,9 +251,9 @@ get("key-form").addEventListener("submit", (event) => {
     return;
   }
   void (async () => {
-    await act({ type: "saveKey", key, provider: resolveProvider(provider.value) });
-    input.value = "";
-    if (errorBox.hidden) {
+    const saved = await act({ type: "saveKey", key, provider: resolveProvider(provider.value) });
+    if (saved) {
+      input.value = "";
       get<HTMLDetailsElement>("connection").open = false;
       get("notice").textContent = "API key saved. Analyze a page to verify access.";
       get("notice").hidden = false;

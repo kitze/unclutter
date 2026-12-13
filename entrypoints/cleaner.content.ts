@@ -1,7 +1,14 @@
 import { browser } from "wxt/browser";
-import { collectCandidates, createCleaner, uncoveredConsent } from "../lib/dom";
+import { collectCandidates, createCleaner, observedAttributes, uncoveredConsent } from "../lib/dom";
 import { pageContext } from "../lib/page-context";
-import { ANALYSIS_VERSION, unwrap, type PageState, type Profile, type Reply } from "../lib/model";
+import {
+  ANALYSIS_VERSION,
+  createBoundedScheduler,
+  unwrap,
+  type PageState,
+  type Profile,
+  type Reply,
+} from "../lib/model";
 
 export default defineContentScript({
   matches: ["http://*/*", "https://*/*"],
@@ -15,7 +22,6 @@ export default defineContentScript({
       hiddenCount: 0,
     };
     let revision = 0;
-    let timeout: number | undefined;
     let lastUrl = location.href;
     let autoTimer: number | undefined;
     let autoPendingKey: string | null = null;
@@ -114,16 +120,16 @@ export default defineContentScript({
       void sync().catch(() => {
         cleaner.restore();
       });
-    const schedule = () => {
-      clearTimeout(timeout);
-      timeout = ctx.setTimeout(safelySync, 180);
-    };
+    const { schedule, cancel: cancelScheduled } = createBoundedScheduler(safelySync, 180, 1000, {
+      setTimeout: (fn, ms) => ctx.setTimeout(fn, ms),
+      clearTimeout: (id) => clearTimeout(id),
+    });
     const observer = new MutationObserver(schedule);
     observer.observe(document.documentElement, {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ["class", "id", "data-testid", "data-component", "content", "style"],
+      attributeFilter: observedAttributes,
     });
     ctx.addEventListener(document, "visibilitychange", () => {
       if (document.visibilityState === "visible") safelySync();
@@ -163,7 +169,7 @@ export default defineContentScript({
     browser.runtime.onMessage.addListener(listener);
     ctx.onInvalidated(() => {
       revision++;
-      clearTimeout(timeout);
+      cancelScheduled();
       clearTimeout(autoTimer);
       clearTimeout(consentTimer);
       observer.disconnect();

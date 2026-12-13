@@ -9,6 +9,9 @@ const clutter =
 // Stable vendor prefixes survive per-session numeric IDs. BBC's public ad
 // bootstrap uses Sourcepoint (cdn.privacy-mgmt.com) and ngasCookiePrompt.
 const consentPrefixes = ["sp_message_container_", "sp_message_iframe_"];
+// Attributes rule selectors may target. The cleaner observes these so attribute changes resync.
+export const selectorAttributes = ["data-testid", "data-component", "data-test", "data-qa"];
+export const observedAttributes = ["class", "id", ...selectorAttributes, "content", "style"];
 const stable = (value: string) =>
   value.length >= 3 &&
   value.length < 90 &&
@@ -79,8 +82,9 @@ export function isProtected(el: Element): boolean {
 }
 
 export function matchingElements(doc: Document, selector: string): Element[] {
-  const ordinary =
-    /^[a-z][a-z0-9-]*(?:\[data-(?:testid|component|test|qa)="[\w-]{3,89}"\]|#[\w-]{3,89}|\.[\w-]{3,89})$/;
+  const ordinary = new RegExp(
+    `^[a-z][a-z0-9-]*(?:\\[(?:${selectorAttributes.join("|")})="[\\w-]{3,89}"\\]|#[\\w-]{3,89}|\\.[\\w-]{3,89})$`,
+  );
   const consentPrefix = /^(?:div|iframe)\[id\^="(sp_message_container_|sp_message_iframe_)"\]$/;
   if (!ordinary.test(selector) && !consentPrefix.test(selector)) return [];
   try {
@@ -94,19 +98,31 @@ export function matchingElements(doc: Document, selector: string): Element[] {
 
 function selectorFor(el: Element, doc: Document): string | null {
   const tag = el.tagName.toLowerCase();
-  const options: string[] = [];
+  // "named": the selector itself says clutter or consent, so every element it matches does too.
+  const options: { selector: string; named: boolean }[] = [];
+  const named = (value: string) => clutter.test(value) || consentName.test(value);
   const prefix = consentPrefixes.find((value) => el.id.startsWith(value));
-  if (prefix && ["div", "iframe"].includes(tag)) options.push(`${tag}[id^="${prefix}"]`);
-  for (const attr of ["data-testid", "data-component", "data-test", "data-qa"]) {
+  if (prefix && ["div", "iframe"].includes(tag))
+    options.push({ selector: `${tag}[id^="${prefix}"]`, named: true });
+  for (const attr of selectorAttributes) {
     const value = el.getAttribute(attr);
-    if (value && stable(value)) options.push(`${tag}[${attr}="${value}"]`);
+    if (value && stable(value))
+      options.push({ selector: `${tag}[${attr}="${value}"]`, named: named(value) });
   }
-  if (stable(el.id)) options.push(`${tag}#${el.id}`);
+  if (stable(el.id)) options.push({ selector: `${tag}#${el.id}`, named: named(el.id) });
   const classes = [...el.classList]
     .filter(stable)
     .sort((a, b) => Number(clutter.test(b)) - Number(clutter.test(a)));
-  options.push(...classes.map((c) => `${tag}.${c}`));
-  return options.find((selector) => matchingElements(doc, selector).includes(el)) ?? null;
+  options.push(...classes.map((c) => ({ selector: `${tag}.${c}`, named: named(c) })));
+  const usable = options
+    .map((option) => ({ ...option, matches: matchingElements(doc, option.selector) }))
+    .filter((option) => option.matches.includes(el));
+  // A rule hides every match, but only this element is classified. A shared generic selector
+  // (div.card) would hide unrelated siblings, so prefer a unique one and skip ambiguous ones.
+  return (
+    (usable.find((option) => option.matches.length === 1) ?? usable.find((option) => option.named))
+      ?.selector ?? null
+  );
 }
 
 function redact(text: string): string {

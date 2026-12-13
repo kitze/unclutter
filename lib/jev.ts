@@ -160,7 +160,9 @@ async function evaluateLaya(snapshot: Snapshot, key: string, endpoint: string): 
   const answers: Record<string, unknown> = {};
   const failed = new AbortController();
   const worker = async () => {
-    for (let candidate = queue.shift(); candidate; candidate = queue.shift()) {
+    while (!failed.signal.aborted) {
+      const candidate = queue.shift();
+      if (!candidate) return;
       let response: Response;
       try {
         response = await fetch(url, {
@@ -187,7 +189,15 @@ async function evaluateLaya(snapshot: Snapshot, key: string, endpoint: string): 
             : "Check the Laya server log.";
         throw new Error(`Laya request failed: HTTP ${response.status}. ${advice}`);
       }
-      const answer = responseSchema.parse(await response.json()).answers[candidate.id];
+      let answer: unknown;
+      try {
+        answer = responseSchema.parse(await response.json()).answers[candidate.id];
+      } catch (error) {
+        // A sibling failure aborted this read; that failure is the one reported.
+        if (failed.signal.aborted) return;
+        failed.abort();
+        throw error;
+      }
       if (answer) answers[candidate.id] = answer;
     }
   };
