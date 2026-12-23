@@ -114,6 +114,8 @@ export function hash(value: string): string {
  * - For ordinary re-analysis, preserve disabled choices on matching selectors and retain
  *   disabled rules absent from the new result so keep-visible overrides are not lost.
  */
+const MAX_PROFILE_RULES = 60;
+
 export function mergeProfileRules(
   before: Profile | null,
   evaluated: Rule[],
@@ -122,30 +124,50 @@ export function mergeProfileRules(
   const previous = before?.rules ?? [];
   const disabledSelectors = new Set(previous.filter((r) => !r.enabled).map((r) => r.selector));
   if (reason === "consent") {
-    const merged: Rule[] = previous.map((r) => ({ ...r }));
-    const seen = new Set(merged.map((r) => r.selector));
+    const existing: Rule[] = previous.map((r) => ({ ...r }));
+    const seen = new Set(existing.map((r) => r.selector));
+    const added: Rule[] = [];
     for (const rule of evaluated) {
       if (seen.has(rule.selector)) continue;
       seen.add(rule.selector);
-      merged.push({
+      added.push({
         ...rule,
         enabled: disabledSelectors.has(rule.selector) ? false : rule.enabled,
       });
     }
-    return merged.slice(0, 60);
+    const keptAdded = added.slice(0, MAX_PROFILE_RULES);
+    const budget = MAX_PROFILE_RULES - keptAdded.length;
+    if (existing.length <= budget) return [...existing, ...keptAdded];
+    // Preserve disabled overrides when trimming existing rules to make room for new consent rules.
+    const disabledCount = existing.filter((r) => !r.enabled).length;
+    let enabledBudget = Math.max(0, budget - disabledCount);
+    const keptExisting: Rule[] = [];
+    for (const rule of existing) {
+      if (keptExisting.length >= budget) break;
+      if (!rule.enabled) {
+        keptExisting.push(rule);
+      } else if (enabledBudget > 0) {
+        keptExisting.push(rule);
+        enabledBudget--;
+      }
+    }
+    return [...keptExisting, ...keptAdded];
   }
   const next: Rule[] = evaluated.map((rule) => ({
     ...rule,
     enabled: disabledSelectors.has(rule.selector) ? false : rule.enabled,
   }));
   const present = new Set(next.map((r) => r.selector));
+  const preservedDisabled: Rule[] = [];
   for (const old of previous) {
     if (!old.enabled && !present.has(old.selector)) {
       present.add(old.selector);
-      next.push({ ...old });
+      preservedDisabled.push({ ...old });
     }
   }
-  return next.slice(0, 60);
+  const keptDisabled = preservedDisabled.slice(0, MAX_PROFILE_RULES);
+  const keptNext = next.slice(0, MAX_PROFILE_RULES - keptDisabled.length);
+  return [...keptNext, ...keptDisabled];
 }
 
 /**
