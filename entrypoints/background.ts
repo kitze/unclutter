@@ -369,6 +369,7 @@ export default defineBackground(() => {
         if (message.type === "forget")
           await browser.storage.local.remove([
             profileKey(saved.key),
+            `auto:${saved.key}:a${ANALYSIS_VERSION}`,
             `consent:${saved.key}:a${ANALYSIS_VERSION}`,
           ]);
         else {

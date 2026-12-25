@@ -14,6 +14,12 @@ export default defineContentScript({
   matches: ["http://*/*", "https://*/*"],
   runAt: "document_idle",
   main(ctx) {
+    if (
+      !browser?.runtime?.onMessage ||
+      typeof browser.runtime.onMessage.addListener !== "function" ||
+      typeof browser.runtime.sendMessage !== "function"
+    )
+      return;
     const cleaner = createCleaner(document);
     let state: PageState = {
       context: pageContext(document, location.href),
@@ -53,8 +59,8 @@ export default defineContentScript({
         )
           return;
         autoRequested.add(key);
-        void browser.runtime
-          .sendMessage({ type: "visit", context: state.context })
+        void browser?.runtime
+          ?.sendMessage({ type: "visit", context: state.context })
           .catch(() => undefined);
       }, 1500);
     };
@@ -84,8 +90,8 @@ export default defineContentScript({
         )
           return;
         consentRequested.add(key);
-        void browser.runtime
-          .sendMessage({ type: "visit", context: state.context, reason: "consent" })
+        void browser?.runtime
+          ?.sendMessage({ type: "visit", context: state.context, reason: "consent" })
           .catch(() => undefined);
       }, 1500);
     };
@@ -97,6 +103,11 @@ export default defineContentScript({
         state.hiddenCount = 0;
       }
       lastUrl = location.href;
+      if (typeof browser?.runtime?.sendMessage !== "function") {
+        cleaner.restore();
+        state.hiddenCount = 0;
+        return state;
+      }
       const result = unwrap(
         (await browser.runtime.sendMessage({
           type: "sync",
@@ -149,7 +160,7 @@ export default defineContentScript({
       sender: { id?: string },
       sendResponse: (reply: Reply<unknown>) => void,
     ) => {
-      if (sender.id !== browser.runtime.id) return;
+      if (!browser?.runtime?.id || sender.id !== browser.runtime.id) return;
       const respond = async () => {
         if (message.type === "refresh" || message.type === "state") return sync();
         if (message.type === "snapshot")
@@ -174,7 +185,7 @@ export default defineContentScript({
       clearTimeout(consentTimer);
       observer.disconnect();
       cleaner.restore();
-      browser.runtime.onMessage.removeListener(listener);
+      browser?.runtime?.onMessage?.removeListener(listener);
     });
     safelySync();
   },

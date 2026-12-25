@@ -224,9 +224,21 @@ export function collapseTargets(roots: Element[]): Set<Element> {
   return next;
 }
 
+function randomToken(): string {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return globalThis.crypto.randomUUID().replaceAll("-", "");
+  }
+  if (typeof globalThis.crypto?.getRandomValues === "function") {
+    const bytes = new Uint8Array(16);
+    globalThis.crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  return `${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
+}
+
 type SavedStyle = { value: string; priority: string; applied: string; appliedPriority: string };
 export function createCleaner(doc: Document) {
-  const attribute = `data-unclutter-${crypto.randomUUID().replaceAll("-", "")}`;
+  const attribute = `data-unclutter-${randomToken()}`;
   const style = doc.createElement("style");
   style.textContent = `[${attribute}] { display: none !important; min-height: 0 !important; height: 0 !important; margin: 0 !important; padding: 0 !important; }`;
   const marked = new Set<Element>();
